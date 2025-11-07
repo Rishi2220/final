@@ -1,7 +1,6 @@
 package com.social.network.config;
 
 import com.social.network.security.JwtAuthenticationFilter;
-import com.social.network.security.JwtTokenProvider;
 import com.social.network.security.UserDetailsServiceImpl;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -16,6 +15,10 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.servlet.util.matcher.MvcRequestMatcher;
+import org.springframework.web.servlet.handler.HandlerMappingIntrospector;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 
 @Configuration
 @EnableWebSecurity
@@ -23,26 +26,20 @@ import org.springframework.security.web.authentication.UsernamePasswordAuthentic
 public class SecurityConfig {
 
     private final UserDetailsServiceImpl userDetailsService;
+    private final JwtAuthenticationFilter jwtAuthenticationFilter;
 
-    public SecurityConfig(UserDetailsServiceImpl userDetailsService) {
+    public SecurityConfig(UserDetailsServiceImpl userDetailsService, JwtAuthenticationFilter jwtAuthenticationFilter) {
         this.userDetailsService = userDetailsService;
+        this.jwtAuthenticationFilter = jwtAuthenticationFilter;
     }
 
-    @Bean
-    public JwtAuthenticationFilter jwtAuthenticationFilter() {
-        return new JwtAuthenticationFilter(jwtTokenProvider(), userDetailsService);
-    }
-
-    @Bean("jwtProviderFromConfig")
-    public JwtTokenProvider jwtTokenProvider() {
-        return new JwtTokenProvider();
-    }
-
+    // ✅ Password encoder
     @Bean
     public PasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder();
     }
 
+    // ✅ Authentication provider
     @Bean
     public DaoAuthenticationProvider authenticationProvider() {
         DaoAuthenticationProvider authProvider = new DaoAuthenticationProvider();
@@ -51,36 +48,58 @@ public class SecurityConfig {
         return authProvider;
     }
 
+    // ✅ Authentication Manager
     @Bean
     public AuthenticationManager authenticationManager(AuthenticationConfiguration authConfig) throws Exception {
         return authConfig.getAuthenticationManager();
     }
 
+    // ✅ Required for MVC matchers (Spring Security 6)
     @Bean
-    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+    public MvcRequestMatcher.Builder mvc(HandlerMappingIntrospector introspector) {
+        return new MvcRequestMatcher.Builder(introspector);
+    }
+
+    // ✅ Main Security Filter Chain
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http, MvcRequestMatcher.Builder mvc) throws Exception {
         http
-                .csrf(csrf -> csrf.disable())
+                // Allow H2 console access without CSRF
+                .csrf(csrf -> csrf
+                        .ignoringRequestMatchers(mvc.pattern("/h2-console/**"))
+                        .disable()
+                )
+                // Allow frames for H2 console
+                .headers(headers -> headers.frameOptions(frame -> frame.sameOrigin()))
+                // Stateless JWT
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                // Authorize requests
                 .authorizeHttpRequests(auth -> auth
-                        // public endpoints
-                        .requestMatchers("/api/auth/**").permitAll()
-                        .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/posts/**").permitAll()
-                        .requestMatchers("/signup", "/signup.html","/login.html","/home.html", "/login", "/", "/index").permitAll()
-                        .requestMatchers("/signup", "/login", "/","/home").permitAll()
-                        .requestMatchers("/error", "/error/**").permitAll()           // <-- allow error page
-                        .requestMatchers("/css/**", "/js/**", "/images/**", "/webjars/**").permitAll()
-                        .requestMatchers(org.springframework.http.HttpMethod.OPTIONS, "/**").permitAll()
+                        // Public API endpoints
+                        .requestMatchers(mvc.pattern("/api/auth/**")).permitAll()
+                        .requestMatchers(mvc.pattern("/api/posts/**")).permitAll()
+                        // Public HTML routes
+                        .requestMatchers(mvc.pattern("/signup"), mvc.pattern("/login"),
+                                mvc.pattern("/"), mvc.pattern("/home"),
+                                mvc.pattern("/signup.html"), mvc.pattern("/login.html"),
+                                mvc.pattern("/home.html")).permitAll()
+                        // Static resources
+                        .requestMatchers(mvc.pattern("/css/**"), mvc.pattern("/js/**"),
+                                mvc.pattern("/images/**"), mvc.pattern("/webjars/**")).permitAll()
+                        // H2 console
+                        .requestMatchers(mvc.pattern("/h2-console/**")).permitAll()
+                        // Error pages
+                        .requestMatchers(mvc.pattern("/error/**")).permitAll()
+                        // Everything else requires auth
                         .anyRequest().authenticated()
                 )
+                // Authentication Provider
                 .authenticationProvider(authenticationProvider())
-                .addFilterBefore(jwtAuthenticationFilter(), UsernamePasswordAuthenticationFilter.class)
-                .exceptionHandling(ex -> ex
-                        // return 401 for API unauthorized rather than default behaviour (optional)
-                        .authenticationEntryPoint(new org.springframework.security.web.authentication.HttpStatusEntryPoint(org.springframework.http.HttpStatus.UNAUTHORIZED))
-                );
+                // JWT filter before UsernamePasswordAuthenticationFilter
+                .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+                // Handle unauthorized requests
+                .exceptionHandling(ex -> ex.authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)));
 
         return http.build();
     }
-
-
 }
